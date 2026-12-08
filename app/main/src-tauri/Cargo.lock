@@ -4503,7 +4503,7 @@ dependencies = [
 
 [[package]]
 name = "rqs_lib"
-version = "0.11.9"
+version = "0.11.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "rquickshare-x"
-version = "0.11.9"
+version = "0.11.10"
 dependencies = [
  "anyhow",
  "fern",
