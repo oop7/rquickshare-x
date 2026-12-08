@@ -39,7 +39,7 @@ use crate::securemessage::{
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
     encode_point, gen_ecdsa_keypair, gen_random, get_download_dir, hkdf_extract_expand,
-    stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo,
+    safe_file_name, stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
@@ -750,6 +750,37 @@ impl InboundRequest {
             return Err(anyhow!(crate::errors::AppError::NotAnError));
         }
 
+        // Like the reference implementation, keep reading until the frame
+        // type this state expects arrives: some senders interleave an extra
+        // PAIRED_KEY_RESULT (or another setup frame) before the INTRODUCTION,
+        // and failing here used to drop the whole transfer.
+        let expected = match self.state.state {
+            State::SentConnectionResponse => Some((
+                sharing_nearby::v1_frame::FrameType::PairedKeyEncryption,
+                v1_frame.paired_key_encryption.is_some(),
+            )),
+            State::SentPairedKeyResult => Some((
+                sharing_nearby::v1_frame::FrameType::PairedKeyResult,
+                v1_frame.paired_key_result.is_some(),
+            )),
+            State::ReceivedPairedKeyResult => Some((
+                sharing_nearby::v1_frame::FrameType::Introduction,
+                v1_frame.introduction.is_some(),
+            )),
+            _ => None,
+        };
+        if let Some((wanted, present)) = expected {
+            if !present {
+                info!(
+                    "Skipping {:?} frame while waiting for {:?} ({:?})",
+                    v1_frame.r#type(),
+                    wanted,
+                    self.state.state
+                );
+                return Ok(());
+            }
+        }
+
         match self.state.state {
             State::SentConnectionResponse => {
                 debug!("Processing State::SentConnectionResponse");
@@ -847,10 +878,13 @@ impl InboundRequest {
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
-                info!("File name: {}", file.name());
+                // Never trust the remote name as a path: keep only a safe
+                // file name, or a sender could write outside the download dir.
+                let file_name = safe_file_name(file.name());
+                info!("File name: {} (sent as {:?})", file_name, file.name());
 
                 let mut dest = get_download_dir();
-                dest.push(file.name());
+                dest.push(&file_name);
 
                 info!("Destination: {:?}", dest);
                 if dest.exists() {
@@ -858,7 +892,7 @@ impl InboundRequest {
                     dest.pop();
 
                     loop {
-                        dest.push(format!("{}_{}", counter, file.name()));
+                        dest.push(format!("{}_{}", counter, file_name));
                         if !dest.exists() {
                             break;
                         }
@@ -878,7 +912,7 @@ impl InboundRequest {
                 };
                 total_bytes += info.total_size as u64;
                 self.state.transferred_files.insert(file.payload_id(), info);
-                files_name.push(file.name().to_owned());
+                files_name.push(file_name);
             }
 
             let metadata = TransferMetadata {
@@ -1365,5 +1399,75 @@ impl InboundRequest {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sharing_nearby::v1_frame::FrameType;
+    use tokio::net::TcpListener;
+
+    async fn inbound_in(state: State) -> InboundRequest {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (socket, _) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (sender, _) = tokio::sync::broadcast::channel(8);
+        let mut ir = InboundRequest::new(socket.unwrap(), "test".into(), sender);
+        ir.state.state = state;
+        ir
+    }
+
+    fn frame(r#type: FrameType) -> sharing_nearby::Frame {
+        let mut v1 = sharing_nearby::V1Frame {
+            r#type: Some(r#type.into()),
+            ..Default::default()
+        };
+        match r#type {
+            FrameType::PairedKeyResult => {
+                v1.paired_key_result = Some(sharing_nearby::PairedKeyResultFrame {
+                    status: Some(paired_key_result_frame::Status::Unable.into()),
+                });
+            }
+            FrameType::PairedKeyEncryption => {
+                v1.paired_key_encryption = Some(sharing_nearby::PairedKeyEncryptionFrame {
+                    secret_id_hash: Some(vec![0; 6]),
+                    signed_data: Some(vec![0; 72]),
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
+        sharing_nearby::Frame {
+            version: Some(sharing_nearby::frame::Version::V1.into()),
+            v1: Some(v1),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_of_another_type_is_skipped_while_waiting_for_the_introduction() {
+        // Some senders send an extra PAIRED_KEY_RESULT (or another frame)
+        // before the INTRODUCTION; the reference implementation keeps reading
+        // until the expected frame type arrives instead of dropping the
+        // connection ("Missing required fields (ReceivedPairedKeyResult)").
+        let mut ir = inbound_in(State::ReceivedPairedKeyResult).await;
+        ir.process_transfer_setup(&frame(FrameType::PairedKeyResult))
+            .await
+            .expect("a stray frame must not abort the transfer");
+        assert_eq!(ir.state.state, State::ReceivedPairedKeyResult);
+    }
+
+    #[tokio::test]
+    async fn a_frame_of_another_type_is_skipped_while_waiting_for_the_paired_key_result() {
+        let mut ir = inbound_in(State::SentPairedKeyResult).await;
+        ir.process_transfer_setup(&frame(FrameType::PairedKeyEncryption))
+            .await
+            .expect("a stray frame must not abort the transfer");
+        assert_eq!(ir.state.state, State::SentPairedKeyResult);
+        // The expected one still moves the state machine forward.
+        ir.process_transfer_setup(&frame(FrameType::PairedKeyResult))
+            .await
+            .unwrap();
+        assert_eq!(ir.state.state, State::ReceivedPairedKeyResult);
     }
 }
